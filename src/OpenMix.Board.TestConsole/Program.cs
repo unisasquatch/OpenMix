@@ -23,6 +23,8 @@ if (args.Contains("--dumpcards"))
 
 if (args.Contains("--scan"))
 {
+    Console.WriteLine("scanning 15s...");
+#if WINDOWS
     // list every BLE advertiser for a while, flagging DropMix boards
     var seen = new Dictionary<ulong, string>();
     var w = new Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher
@@ -40,9 +42,11 @@ if (args.Contains("--scan"))
         bool board = svc || name.StartsWith(BoardUuids.NamePrefix, StringComparison.OrdinalIgnoreCase);
         Console.WriteLine($"{(board ? "BOARD " : "      ")}{e.BluetoothAddress:X12}  rssi {e.RawSignalStrengthInDBm,4}  '{name}'{(svc ? "  [card service]" : "")}");
     };
-    Console.WriteLine("scanning 15s...");
     w.Start(); await Task.Delay(15000); w.Stop();
     Console.WriteLine($"done ({seen.Count} advertisers).");
+#else
+    Console.WriteLine("--scan (list BLE advertisers) is Windows-only; on macOS the CoreBluetooth helper scans just for DropMix boards — try --board or --board-trace.");
+#endif
     return 0;
 }
 
@@ -78,7 +82,9 @@ board.BatteryLevelChanged += p => Console.WriteLine($"  battery: {p}%");
 Console.WriteLine("scanning for a DropMix board (15s)...");
 if (!await board.ConnectAsync(TimeSpan.FromSeconds(15)))
 {
-    Console.WriteLine("no board found. Pair the board in Windows Bluetooth settings and try again.");
+    Console.WriteLine(OperatingSystem.IsWindows()
+        ? "no board found. Pair the board in Windows Bluetooth settings and try again."
+        : "no board found. Make sure the board is charged, in range, and not connected to the DropMix phone app, then try again.");
     return 0;
 }
 

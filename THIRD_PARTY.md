@@ -5,9 +5,10 @@ The import tools are pinned to exact releases by SHA-256 in `installer/build.ps1
 
 | Component | Used for | License | Text |
 |---|---|---|---|
-| [Photino.NET](https://github.com/tryphotino/photino.NET) | The app window (WebView2) | Apache-2.0 | `Photino.NET-LICENSE.txt`, `Apache-2.0.txt` |
-| [NAudio](https://github.com/naudio/NAudio) | Audio output | MIT | `NAudio-LICENSE.txt` |
+| [Photino.NET](https://github.com/tryphotino/photino.NET) | The app window (WebView2 on Windows, WKWebView on macOS) | Apache-2.0 | `Photino.NET-LICENSE.txt`, `Apache-2.0.txt` |
+| [NAudio](https://github.com/naudio/NAudio) | Audio output on Windows (macOS uses CoreAudio) | MIT | `NAudio-LICENSE.txt` |
 | [NVorbis](https://github.com/NVorbis/NVorbis) | Ogg Vorbis decoding | MIT | `NVorbis-LICENSE.txt` |
+| [SkiaSharp](https://github.com/mono/SkiaSharp) | Importer image handling (FX pictogram crops, wheel pointer tint, card thumbnails, font atlas alpha) | MIT | `SkiaSharp-LICENSE.txt` |
 | [QR Code Generator for JavaScript](https://github.com/kazuhikoarase/qrcode-generator) | Join QR code (`wwwroot/vendor/qrcode.js`) | MIT | `qrcode-generator-LICENSE.txt` |
 | [.NET runtime](https://github.com/dotnet/runtime) | App runtime, plus a private copy for AssetStudioModCLI in `tools/dotnet` | MIT | `dotnet-LICENSE.txt`, `dotnet-THIRD-PARTY-NOTICES.txt` (installer) |
 | [AssetStudioModCLI](https://github.com/aelurum/AssetStudio) 0.20.0 | Reading Unity files during import (`tools/AssetStudioCLI`) | MIT | `AssetStudio-LICENSE.txt` |

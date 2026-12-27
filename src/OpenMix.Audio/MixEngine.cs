@@ -63,6 +63,7 @@ public sealed class MixEngine
     readonly object _cacheLock = new();
     readonly Dictionary<int, Voice> _voices = new();        // key: slot*4 + part index
     readonly Dictionary<string, Rendered> _rendered = new(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> _silentLogged = new(StringComparer.OrdinalIgnoreCase);   // songs already reported as having no playable samples
     sealed record Rendered(float[] Loop, double LoopBeats, double[] Pickups);
     readonly double MasterBeats;                             // GameAudio.loopLengthInBars × 4
     readonly int MasterBars;
@@ -498,6 +499,11 @@ public sealed class MixEngine
             var song = MidiSong.Load(card.SongDir, card.Part, minor);
             song.FitLoop(card.NumBars);
             var loop = CardSynth.Render(song, _cache, SampleRate, out _, at.bpm, tr, allowFormant: slot0);   // dontAllowMaintainFormant = slot != 0
+            bool anySound = false;
+            for (int i = 0; i < loop.Length && !anySound; i++) anySound = loop[i] != 0f;
+            if (!anySound && _silentLogged.Add(Path.GetFileName(card.SongDir)))
+                Console.WriteLine($"mix: {Path.GetFileName(card.SongDir)}: no playable samples — DropMix's song stems are encrypted; " +
+                                  $"add your own .ogg/.wav stems to {card.SongDir}/samples/ (docs/GETTING_STARTED.md)");
             var r = new Rendered(loop, song.LoopBars * 4.0, song.PickupBeats.Where(b => b < song.LoopBars * 4.0).Distinct().OrderBy(b => b).ToArray());
             if (_rendered.Count > 400) _rendered.Clear();
             _rendered[cacheKey] = r;

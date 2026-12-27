@@ -1,12 +1,67 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0-windows10.0.26100.0</TargetFramework>
-    <SupportedOSPlatformVersion>10.0.18362.0</SupportedOSPlatformVersion>
+    <!-- Windows keeps the original WinRT TFM; macOS/Linux build against plain net9.0. -->
+    <TargetFramework Condition="'$(OS)' == 'Windows_NT'">net9.0-windows10.0.26100.0</TargetFramework>
+    <TargetFramework Condition="'$(OS)' != 'Windows_NT'">net9.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
   </PropertyGroup>
+
+  <!-- Windows: WinRT GATT driver (DropMixBoard.cs). macOS/Linux: CoreBluetooth helper (DropMixBoard.Mac.cs + Mac/ble-helper.swift). -->
+  <PropertyGroup>
+    <IsWindowsTarget>$(TargetFramework.Contains('-windows'))</IsWindowsTarget>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(IsWindowsTarget)' == 'true'">
+    <Compile Remove="DropMixBoard.Mac.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(IsWindowsTarget)' != 'true'">
+    <Compile Remove="DropMixBoard.cs" />
+  </ItemGroup>
+
+  <!-- macOS only: build the CoreBluetooth bridge as a tiny .app bundle (ble-helper.app) with the system Swift compiler.
+       It is launched through LaunchServices so macOS attributes Bluetooth permission to its own Info.plist.
+       (IntermediateOutputPath isn't set yet while the project body is evaluated, so spell out the obj path.)
+       installer/mac/build.sh sets OPENMIX_SWIFT_TARGET (e.g. "-target x86_64-apple-macos12.0") when it cross-builds
+       x64 on an Apple Silicon Mac; the "cross" folder keeps that helper apart from the host-architecture build. -->
+  <PropertyGroup Condition="'$(IsWindowsTarget)' != 'true' and $([MSBuild]::IsOSPlatform('OSX'))">
+    <BleHelperSource>$(MSBuildProjectDirectory)/Mac/ble-helper.swift</BleHelperSource>
+    <BleHelperPlist>$(MSBuildProjectDirectory)/Mac/ble-helper-Info.plist</BleHelperPlist>
+    <BleHelperArch Condition="'$(OPENMIX_SWIFT_TARGET)' != ''">cross</BleHelperArch>
+    <BleHelperArch Condition="'$(BleHelperArch)' == ''">host</BleHelperArch>
+    <BleHelperOutDir>$(BaseIntermediateOutputPath)$(Configuration)/$(TargetFramework)/$(BleHelperArch)/</BleHelperOutDir>
+    <BleHelperApp>$(BleHelperOutDir)ble-helper.app</BleHelperApp>
+    <BleHelperBinary>$(BleHelperApp)/Contents/MacOS/ble-helper</BleHelperBinary>
+    <BleHelperStamp>$(BleHelperOutDir)ble-helper.stamp</BleHelperStamp>
+  </PropertyGroup>
+
+  <Target Name="BuildBleHelper" BeforeTargets="AssignTargetPaths" Condition="'$(IsWindowsTarget)' != 'true' and $([MSBuild]::IsOSPlatform('OSX'))"
+          Inputs="$(BleHelperSource);$(BleHelperPlist)" Outputs="$(BleHelperStamp)">
+    <Exec Command="mkdir -p &quot;$(BleHelperApp)/Contents/MacOS&quot; &amp;&amp; cp &quot;$(BleHelperPlist)&quot; &quot;$(BleHelperApp)/Contents/Info.plist&quot; &amp;&amp; xcrun swiftc -O $(OPENMIX_SWIFT_TARGET) -o &quot;$(BleHelperBinary)&quot; &quot;$(BleHelperSource)&quot; -framework CoreBluetooth -framework Foundation &amp;&amp; codesign --force --sign - &quot;$(BleHelperApp)&quot; &amp;&amp; touch &quot;$(BleHelperStamp)&quot;" />
+  </Target>
+
+  <Target Name="AddBleHelperToOutput" BeforeTargets="AssignTargetPaths" DependsOnTargets="BuildBleHelper" Condition="'$(IsWindowsTarget)' != 'true' and $([MSBuild]::IsOSPlatform('OSX'))">
+    <ItemGroup>
+      <Content Include="$(BleHelperApp)/Contents/Info.plist">
+        <Link>ble-helper.app/Contents/Info.plist</Link>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </Content>
+      <Content Include="$(BleHelperApp)/Contents/_CodeSignature/CodeResources" Condition="Exists('$(BleHelperApp)/Contents/_CodeSignature/CodeResources')">
+        <Link>ble-helper.app/Contents/_CodeSignature/CodeResources</Link>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </Content>
+      <Content Include="$(BleHelperBinary)">
+        <Link>ble-helper.app/Contents/MacOS/ble-helper</Link>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </Content>
+    </ItemGroup>
+  </Target>
 
 </Project>

@@ -1,8 +1,7 @@
-using System.Drawing;
-using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using SkiaSharp;
 
 namespace OpenMix.Importer;
 
@@ -163,20 +162,13 @@ public static class FontBuilder
 
     static float[] LoadAlpha(string png, out int w, out int h)
     {
-        using var im = new Bitmap(png);
-        w = im.Width; h = im.Height;
-        var a = new float[w * h];
-        var data = im.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-        try
-        {
-            var row = new byte[data.Stride];
-            for (int y = 0; y < h; y++)
-            {
-                Marshal.Copy(data.Scan0 + y * data.Stride, row, 0, data.Stride);
-                for (int x = 0; x < w; x++) a[y * w + x] = row[x * 4 + 3] / 255f;
-            }
-        }
-        finally { im.UnlockBits(data); }
+        using var im = SKBitmap.Decode(png);
+        if (im == null) throw new InvalidDataException($"couldn't read {Path.GetFileName(png)}");
+        int width = im.Width, height = im.Height;
+        w = width; h = height;
+        var a = new float[width * height];
+        var px = im.Pixels;
+        for (int i = 0; i < a.Length; i++) a[i] = px[i].Alpha / 255f;
         return a;
     }
 

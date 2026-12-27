@@ -17,6 +17,10 @@ static class SetupMode
     // Pinned to r35.0.0 and verified by SHA-256 — the same release the installer bundles as its optional adb component.
     const string PlatformToolsUrl = "https://dl.google.com/android/repository/platform-tools_r35.0.0-windows.zip";
     const string PlatformToolsSha256 = "7AB78A8F8B305AE4D0DE647D99C43599744DE61A0838D3A47BDA0CDFFEFEE87E";
+    const string PlatformToolsMacUrl = "https://dl.google.com/android/repository/platform-tools_r35.0.0-darwin.zip";
+    const string PlatformToolsMacSha256 = "85C75AC31556DC95712CF1BDEC592098E6C5067DC485356591D85932178BF8CD";
+    static bool IsMac => OperatingSystem.IsMacOS();
+    static string AdbExe => OperatingSystem.IsWindows() ? "adb.exe" : "adb";
 
     static string ImportDir => Path.Combine(Path.GetDirectoryName(ContentPaths.Default)!, "import");
     static string ApkPath => Path.Combine(ImportDir, "game.apk");
@@ -26,7 +30,7 @@ static class SetupMode
 
     static void Say(string s) { lock (Lock) { Log.Add(s); if (Log.Count > 400) Log.RemoveAt(0); } Console.WriteLine("setup: " + s); }
 
-    public static async Task RunAsync(int port, bool noWindow, string[] args, Action<string, IHostApplicationLifetime> window)
+    public static Task RunAsync(int port, bool noWindow, string[] args, Action<string, IHostApplicationLifetime> window)
     {
         Directory.CreateDirectory(ImportDir);
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = Array.Empty<string>(), ContentRootPath = ContentPaths.WebRoot() });
@@ -121,21 +125,27 @@ static class SetupMode
         {
             lock (Lock) if (_state != "done") return Results.BadRequest();
             _restart = true;
+            // macOS: closing the window ends this process, so launch the replacement before stopping (see below).
+            if (OperatingSystem.IsMacOS()) StartMacReplacement(args);
             _ = Task.Run(async () => { await Task.Delay(300); life.StopApplication(); });
             return Results.Ok();
         });
 
         Say("waiting for your game files");
-        if (noWindow) Console.WriteLine($"Setup: {HostGuard.WindowUrl($"http://localhost:{port}/setup.html")}");
-        if (noWindow) await app.RunAsync();
+        Console.WriteLine($"Setup: {HostGuard.WindowUrl($"http://localhost:{port}/setup.html")}");
+        // Blocking waits keep this method on the caller's thread (the process main thread), because the Photino
+        // window must be created there on macOS. Setup's background work already runs on its own tasks/threads.
+        if (noWindow) app.RunAsync().GetAwaiter().GetResult();
         else
         {
-            await app.StartAsync();
+            app.StartAsync().GetAwaiter().GetResult();
             window(HostGuard.WindowUrl($"http://localhost:{port}/setup.html"), app.Lifetime);
             using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            try { await app.StopAsync(stop.Token); } catch { }
+            try { app.StopAsync(stop.Token).GetAwaiter().GetResult(); } catch { }
         }
-        if (_restart)
+        // Windows only: on macOS the process ends when the setup window closes (AppKit terminates an app when its
+        // last window closes), so the replacement was already launched by StartMacReplacement from /api/setup/finish.
+        if (_restart && !OperatingSystem.IsMacOS())
         {
             try { File.Delete(ApkPath); File.Delete(ObbPath); } catch { }
             var psi = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false };
@@ -143,6 +153,46 @@ static class SetupMode
             Process.Start(psi);
         }
         Environment.Exit(0);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>macOS setup → game hand-off. StopApplication closes the only window, and Photino's macOS app delegate
+    /// terminates the process when its last window closes, so the relaunch can't happen after window(...) returns as
+    /// on Windows. Instead: remove the uploaded archives, start the replacement now (LaunchServices inside
+    /// OpenMix.app, else the same executable directly) with --wait-pid so it lets this process release the HTTP port
+    /// first, and let /api/setup/finish stop this instance. The new instance finds the imported content and starts
+    /// the game.</summary>
+    static void StartMacReplacement(string[] args)
+    {
+        try { File.Delete(ApkPath); File.Delete(ObbPath); } catch { }
+        try
+        {
+            var exe = Environment.ProcessPath!;
+            var bundle = MacAppBundle(exe);
+            var psi = bundle != null ? new ProcessStartInfo("/usr/bin/open") { UseShellExecute = false } : new ProcessStartInfo(exe) { UseShellExecute = false };
+            if (bundle != null) { psi.ArgumentList.Add("-n"); psi.ArgumentList.Add("-a"); psi.ArgumentList.Add(bundle); psi.ArgumentList.Add("--args"); }
+            psi.ArgumentList.Add("--wait-pid"); psi.ArgumentList.Add(Environment.ProcessId.ToString());
+            foreach (var a in args) psi.ArgumentList.Add(a);
+            using var p = Process.Start(psi);
+            // `open` reporting failure (bundle moved, LaunchServices refused): the setup instance still stops below
+            // (closing its window ends the process), so say what happened — relaunching manually lands in the game.
+            if (bundle != null && p != null && p.WaitForExit(5000) && p.ExitCode != 0)
+                Say($"couldn't start OpenMix automatically (open exit code {p.ExitCode}); open OpenMix again from Applications");
+        }
+        catch (Exception e)
+        {
+            Say($"couldn't start OpenMix automatically ({e.Message}); open OpenMix again from Applications");
+        }
+    }
+
+    /// <summary>The .app bundle containing a running executable, if it lives at …/X.app/Contents/MacOS/X.</summary>
+    static string? MacAppBundle(string exe)
+    {
+        if (!OperatingSystem.IsMacOS()) return null;
+        var dir = new DirectoryInfo(Path.GetDirectoryName(exe)!);
+        if (dir.Name != "MacOS" || dir.Parent?.Name != "Contents") return null;
+        var app = dir.Parent.Parent;
+        return app != null && app.Name.EndsWith(".app", StringComparison.OrdinalIgnoreCase) ? app.FullName : null;
     }
 
     static bool LooksLikeZip(string f)
@@ -158,23 +208,25 @@ static class SetupMode
         foreach (var p in new[]
         {
             Environment.GetEnvironmentVariable("OPENMIX_ADB"),                                   // development override
-            Path.Combine(AdbDir, "adb.exe"),                                                     // installed by setup
-            Path.Combine(AppContext.BaseDirectory, "tools", "platform-tools", "adb.exe"),        // bundled, if ever
+            Path.Combine(AdbDir, AdbExe),                                                        // installed by setup
+            OpenMix.Importer.ToolPaths.Find($"platform-tools/{AdbExe}"),                         // bundled (Windows tools\, macOS Resources/tools)
         })
             if (!string.IsNullOrEmpty(p) && File.Exists(p)) return p;
-        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))       // already on PATH
-            if (dir.Trim().Length > 0 && File.Exists(Path.Combine(dir.Trim(), "adb.exe"))) return Path.Combine(dir.Trim(), "adb.exe");
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))   // already on PATH
+            if (dir.Trim().Length > 0 && File.Exists(Path.Combine(dir.Trim(), AdbExe))) return Path.Combine(dir.Trim(), AdbExe);
         return null;
     }
 
-    /// <summary>Downloads Google's official Android platform-tools and keeps adb.exe (plus its DLLs) in OpenMix's
-    /// data folder. Only ever called from the user's click on "Install adb".</summary>
+    /// <summary>Downloads Google's official Android platform-tools and keeps adb (plus its DLLs on Windows) in
+    /// OpenMix's data folder. Only ever called from the user's click on "Install adb".</summary>
     static async Task InstallAdbAsync()
     {
         Directory.CreateDirectory(AdbDir);
         var zip = Path.Combine(AdbDir, "platform-tools.zip.tmp");
         try
         {
+            var url = IsMac ? PlatformToolsMacUrl : PlatformToolsUrl;
+            var wantSha = IsMac ? PlatformToolsMacSha256 : PlatformToolsSha256;
             // OPENMIX_ADB_ZIP lets a developer point at a local zip instead of downloading (offline tests).
             var preset = Environment.GetEnvironmentVariable("OPENMIX_ADB_ZIP");
             if (preset is { Length: > 0 } && File.Exists(preset)) { Say("installing adb from a local platform-tools zip…"); File.Copy(preset, zip, true); }
@@ -183,7 +235,7 @@ static class SetupMode
                 Say("downloading Android platform-tools from Google…");
                 using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
                 http.DefaultRequestHeaders.UserAgent.ParseAdd("OpenMix-setup");
-                using var resp = await http.GetAsync(PlatformToolsUrl, HttpCompletionOption.ResponseHeadersRead);
+                using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
                 resp.EnsureSuccessStatusCode();
                 await using var src = await resp.Content.ReadAsStreamAsync();
                 await using var dst = File.Create(zip);
@@ -196,13 +248,14 @@ static class SetupMode
             await using (var fs = File.OpenRead(zip))
             {
                 var hash = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(fs));
-                if (!hash.Equals(PlatformToolsSha256, StringComparison.OrdinalIgnoreCase))
+                if (!hash.Equals(wantSha, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("the download didn't match the expected adb release (checksum mismatch).");
             }
 
             Say($"extracting adb ({len / 1048576} MB)…");
-            var want = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-                { "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "NOTICE.txt", "source.properties" };
+            var want = OperatingSystem.IsWindows()
+                ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "NOTICE.txt", "source.properties" }
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "adb", "NOTICE.txt", "source.properties" };
             var root = Path.GetFullPath(AdbDir);
             using (var za = ZipFile.OpenRead(zip))
                 foreach (var e in za.Entries)
@@ -216,8 +269,11 @@ static class SetupMode
                     e.ExtractToFile(dest, overwrite: true);
                 }
 
-            var adb = Path.Combine(AdbDir, "adb.exe");
-            if (!File.Exists(adb)) throw new InvalidOperationException("adb.exe wasn't in the download.");
+            var adb = Path.Combine(AdbDir, AdbExe);
+            if (!File.Exists(adb)) throw new InvalidOperationException($"{AdbExe} wasn't in the download.");
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(adb, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                    | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
             var ver = RunAdbSafe(adb, 8000, "version");
             if (!ver.Contains("Android Debug Bridge", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("adb didn't start after install.");

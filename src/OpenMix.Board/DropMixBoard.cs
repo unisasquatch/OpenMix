@@ -7,70 +7,24 @@ using Windows.Storage.Streams;
 
 namespace OpenMix.Board;
 
-/// <summary>Windows (WinRT GATT) driver for the physical DropMix board. Scans for the
-/// board by its card-service UUID / name, connects, subscribes to notifications, and
-/// exposes the reverse-engineered protocol: poll the slots, detect card add/remove,
-/// drive the LEDs, read the battery and firmware, and relay the EQ button.
+/// <summary>Windows (WinRT GATT) transport for the physical DropMix board. Scans for the board by its card-service
+/// UUID / name, connects, subscribes to notifications and implements the shared protocol layer declared in
+/// DropMixBoard.Shared.cs (which also lives in this class): poll the slots, detect card add/remove, drive the LEDs,
+/// read the battery and firmware, and relay the EQ button.
 ///
-/// Not yet tested against hardware (no board available during development); the wire
-/// protocol matches the RE notes and the pure layer in <see cref="BoardProtocol"/>.</summary>
-public sealed class DropMixBoard : IAsyncDisposable
+/// Wire protocol verified on hardware (see docs/BOARD.md).</summary>
+public sealed partial class DropMixBoard
 {
     private BluetoothLEDevice? _device;
     private GattCharacteristic? _reqOp, _dataTx, _opSts, _btnSts, _imdLed, _ledBrtSeq, _ledTime, _battery, _firmware;
 
-    private readonly SemaphoreSlim _reqLock = new(1, 1);
-    private readonly BoardProtocol.FrameReassembler _reassembler = new();
-    private readonly SlotTracker _tracker = new();
-    private TaskCompletionSource<BoardProtocol.Frame>? _pending;
-
-    public event Action<CardEvent>? CardChanged;
-
-    /// <summary>While true, slot polling pauses (the app suppresses card-count requests during the wheel,
-    /// coin flip and Clash start) and resumes reading afterwards.</summary>
-    public Func<bool>? SuspendPolling { get; set; }
-
-    /// <summary>What the tracker believes is on each game slot (bottom → top).</summary>
-    public IReadOnlyList<Cti>[] Contents() => Enumerable.Range(0, 5).Select(i => _tracker.Contents((Slot)i)).ToArray();
-    public int CardCount => Contents().Sum(c => c.Count);
-
-    /// <summary>Seed the tracker with known stacks (after a reconnect).</summary>
-    public void Seed(IReadOnlyList<Cti>[] stacks) { for (int i = 0; i < 5 && i < stacks.Length; i++) _tracker.Seed((Slot)i, stacks[i]); }
-
-    /// <summary>BluetoothBoardReader kAutomatic read size: Tiny if &lt;10 cards and no stack ≥4; Small if a stack has
-    /// 4–6 or there are 10–24 cards; Medium if &lt;45 cards and no stack ≥10; else Large.</summary>
-    public static BoardProtocol.ReadSize AutoReadSize(int total, int tallest) =>
-        total < 10 && tallest < 4 ? BoardProtocol.ReadSize.Tiny
-        : tallest <= 6 && total < 25 ? BoardProtocol.ReadSize.Small
-        : total < 45 && tallest < 10 ? BoardProtocol.ReadSize.Medium
-        : BoardProtocol.ReadSize.Large;
-    public event Action<SlotContents>? SlotResynced;
-    public event Action<BoardButton>? ButtonPressed;
-    public event Action<int>? BatteryLevelChanged;      // percent
-    public event Action<string>? Log;
-    /// <summary>Raw traffic trace (hex), for tuning against hardware. Null = off.</summary>
-    public Action<string>? Trace { get; set; }
-    /// <summary>Raised when the BLE link drops after a successful connect.</summary>
-    public event Action? Disconnected;
-    public string? DeviceName => _device?.Name;
-
-    public string? FirmwareVersion { get; private set; }
-    public bool IsConnected => _device?.ConnectionStatus == BluetoothConnectionStatus.Connected;
-
     // ---- connection ------------------------------------------------------------
 
     /// <summary>Scan for a board and connect. Returns false on timeout.</summary>
-    /// <summary>GetBluetoothRSSIConnectThreshold: adverts weaker than this (dBm) don't connect (-60); the connect
-    /// panel's retry sets IgnoreRssi (the original's threshold -999).</summary>
-    public int RssiThreshold { get; set; } = -60;
-    public bool IgnoreRssi { get; set; }
-    /// <summary>A board was heard but too far away (BluetoothConnectionChecker OutOfRange).</summary>
-    public event Action<short>? OutOfRange;
-    /// <summary>BluetoothBoardReader: not board-ready within 8 s of connecting → disconnect, connection failed.</summary>
-    public static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(8);
-
     public async Task<bool> ConnectAsync(TimeSpan timeout, bool includeOta = false)
     {
+        ConnectFailed = false;
+        _ready = false;
         ulong address = await ScanForBoardAsync(timeout, includeOta).ConfigureAwait(false);
         if (address == 0) return false;
         var ready = ConnectToAsync(address);
@@ -85,18 +39,15 @@ public sealed class DropMixBoard : IAsyncDisposable
         ConnectFailed = !ok;
         return ok;
     }
-    /// <summary>The last attempt found a board but couldn't get it ready (the panel's "ERROR CONNECTING").</summary>
-    public bool ConnectFailed { get; private set; }
 
     async Task<bool> ConnectToAsync(ulong address)
     {
-
         _device = await BluetoothLEDevice.FromBluetoothAddressAsync(address);
         if (_device == null) { Log?.Invoke("FromBluetoothAddressAsync returned null"); return false; }
         _device.ConnectionStatusChanged += (d, _) =>
         {
             Log?.Invoke($"link {d.ConnectionStatus}");
-            if (d.ConnectionStatus == BluetoothConnectionStatus.Disconnected && _ready) { _ready = false; Disconnected?.Invoke(); }
+            if (d.ConnectionStatus == BluetoothConnectionStatus.Disconnected) MarkDisconnected();
         };
         await EnsurePairedAsync(_device).ConfigureAwait(false);
         // The app calls requestConnectionPriority(HIGH) after connecting; the Windows 11 equivalent is the
@@ -133,22 +84,19 @@ public sealed class DropMixBoard : IAsyncDisposable
             return false;
         }
 
-        _dataTx.ValueChanged += OnDataTx;
+        _dataTx.ValueChanged += (_, a) => OnDataTx(ToBytes(a.CharacteristicValue));
         await Subscribe(_dataTx);
         await Subscribe(_opSts!);
-        if (_btnSts != null) { _btnSts.ValueChanged += OnButton; await Subscribe(_btnSts); }
+        if (_btnSts != null) { _btnSts.ValueChanged += (_, a) => OnButton(ToBytes(a.CharacteristicValue)); await Subscribe(_btnSts); }
 
         foreach (var (n, c) in new[] { ("REQ_OP", _reqOp), ("DATA_TX", _dataTx), ("OP_STS", _opSts), ("BTN_STS", _btnSts), ("IMD_LED", _imdLed), ("LED_BRT_SEQ", _ledBrtSeq), ("LED_TIME", _ledTime) })
             Trace?.Invoke($"{n}: {(c == null ? "missing" : c.CharacteristicProperties.ToString())}");
-        _opSts.ValueChanged += (_, a) => Trace?.Invoke($"rx OP_STS {Hex(ToBytes(a.CharacteristicValue))}");
+        _opSts.ValueChanged += (_, a) => OnOpSts(ToBytes(a.CharacteristicValue));
 
         await LoadDeviceInfoAsync();
-        _ready = true;
-        Log?.Invoke($"connected to {_device.Name} (fw {FirmwareVersion ?? "?"})");
+        MarkConnected(_device.Name, FirmwareVersion);
         return true;
     }
-
-    private bool _ready;
 
     /// <summary>The board only allows bonded links. Pair from code (Just Works / confirm) so a
     /// console or headless host needs no trip to Windows Settings; already-paired boards skip this.</summary>
@@ -170,8 +118,6 @@ public sealed class DropMixBoard : IAsyncDisposable
         }
         finally { custom.PairingRequested -= OnReq; }
     }
-
-    private static string Hex(byte[] b) => Convert.ToHexString(b);
 
     private async Task<ulong> ScanForBoardAsync(TimeSpan timeout, bool includeOta)
     {
@@ -235,125 +181,24 @@ public sealed class DropMixBoard : IAsyncDisposable
             _battery = await GetChar(bat.Services[0], BoardUuids.BatteryLevel);
     }
 
-    // ---- request / response ----------------------------------------------------
+    // ---- transport contract (see DropMixBoard.Shared.cs) -------------------------
 
-    private void OnDataTx(GattCharacteristic sender, GattValueChangedEventArgs args)
+    private GattCharacteristic? Char(BoardCharacteristic which) => which switch
     {
-        byte[] raw = ToBytes(args.CharacteristicValue);
-        Trace?.Invoke($"rx DATA_TX {Hex(raw)}");
-        BoardProtocol.Frame? frame = _reassembler.Feed(raw);
-        if (_reassembler.NeedsContinue)
-        {
-            // pull the next fragment
-            WriteAsync(_opSts!, BoardProtocol.ContinueCommand.ToArray()).ContinueWith(t => Log?.Invoke($"continue failed: {t.Exception?.InnerException?.Message}"), TaskContinuationOptions.OnlyOnFaulted);
-            return;
-        }
-        if (frame is { } f) _pending?.TrySetResult(f);
-    }
+        BoardCharacteristic.ReqOp => _reqOp,
+        BoardCharacteristic.OpSts => _opSts,
+        BoardCharacteristic.BtnSts => _btnSts,
+        BoardCharacteristic.ImdLed => _imdLed,
+        BoardCharacteristic.LedBrtSeq => _ledBrtSeq,
+        BoardCharacteristic.LedTime => _ledTime,
+        BoardCharacteristic.Battery => _battery,
+    };
 
-    private void OnButton(GattCharacteristic sender, GattValueChangedEventArgs args)
+    private bool HasCharacteristic(BoardCharacteristic which) => Char(which) != null;
+
+    private async Task WriteAsync(BoardCharacteristic which, byte[] data)
     {
-        byte[] b = ToBytes(args.CharacteristicValue);
-        Trace?.Invoke($"rx BTN_STS {Hex(b)}");
-        if (b.Length > 0 && Enum.IsDefined(typeof(BoardButton), (int)b[0]))
-            ButtonPressed?.Invoke((BoardButton)b[0]);
-    }
-
-    /// <summary>Send a request on REQ_OP and await the matching reassembled response.</summary>
-    private async Task<BoardProtocol.Frame> RequestAsync(byte[] request, TimeSpan? timeout = null)
-    {
-        await _reqLock.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            _pending = new TaskCompletionSource<BoardProtocol.Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
-            await WriteAsync(_reqOp!, request).ConfigureAwait(false);
-            var done = await Task.WhenAny(_pending.Task, Task.Delay(timeout ?? TimeSpan.FromSeconds(2)))
-                                 .ConfigureAwait(false);
-            if (done != _pending.Task) throw new TimeoutException($"no response to op 0x{request[0]:X2}");
-            return _pending.Task.Result;
-        }
-        finally { _pending = null; _reqLock.Release(); }
-    }
-
-    // ---- high-level operations -------------------------------------------------
-
-    /// <summary>Poll all slots once; emit card add/remove events, resolving ambiguous
-    /// changes with an A5 full read.</summary>
-    public async Task PollAsync()
-    {
-        var (total, tallest) = _tracker.Heights();
-        var poll = await RequestAsync(BoardProtocol.BuildPoll(0x1F, AutoReadSize(total, tallest)));
-        if (poll.Opcode != BoardProtocol.OpPoll) return;
-        var summaries = BoardProtocol.ParsePoll(poll.Payload);
-
-        var events = _tracker.Update(summaries, out var needFull);
-        foreach (var ev in events) CardChanged?.Invoke(ev);
-
-        foreach (var slot in needFull)
-        {
-            var read = await RequestAsync(BoardProtocol.BuildReadCtis(BoardProtocol.SlotMaskBit(slot)));
-            if (read.Opcode != BoardProtocol.OpReadCtis) continue;
-            var ctis = BoardProtocol.ParseCtis(read.Payload);
-            foreach (var ev in _tracker.ApplyFullRead(slot, ctis)) CardChanged?.Invoke(ev);
-            SlotResynced?.Invoke(new SlotContents(slot, ctis));
-        }
-    }
-
-    /// <summary>Continuously poll until the token is cancelled.</summary>
-    public async Task RunPollLoopAsync(TimeSpan interval, CancellationToken token)
-    {
-        while (!token.IsCancellationRequested)
-        {
-            try { if (SuspendPolling?.Invoke() != true) await PollAsync(); }
-            catch (Exception ex) { Log?.Invoke($"poll error: {ex.Message}"); }
-            try { await Task.Delay(interval, token); } catch (OperationCanceledException) { break; }
-        }
-    }
-
-    /// <summary>Read the 64-bit UIDs of the cards in a slot (A4).</summary>
-    public async Task<ulong[]> ReadUidsAsync(Slot slot)
-    {
-        var f = await RequestAsync(BoardProtocol.BuildReadUids(BoardProtocol.SlotMaskBit(slot)));
-        return f.Opcode == BoardProtocol.OpReadUids ? BoardProtocol.ParseUids(f.Payload) : Array.Empty<ulong>();
-    }
-
-    /// <summary>Request the ECDSA signature bytes for a card UID (A6). A 3-byte payload
-    /// means the board reported failure (returns empty).</summary>
-    public async Task<byte[]> ReadSignatureAsync(ulong uid, TimeSpan? timeout = null)
-    {
-        var f = await RequestAsync(BoardProtocol.BuildSignatureRequest(uid), timeout ?? TimeSpan.FromSeconds(4));
-        return f.Payload.Length <= 3 ? Array.Empty<byte>() : f.Payload;
-    }
-
-    public Task SetLedsAsync(IReadOnlyList<LedColor> leds10) =>
-        WriteAsync(_imdLed!, BoardProtocol.EncodeImmediateLeds(leds10));
-
-    /// <summary>IMD_LED with 20 pre-encoded bytes (see <see cref="BoardLeds"/>).</summary>
-    public Task SetLedsRawAsync(byte[] bytes20) => _imdLed != null ? WriteAsync(_imdLed, bytes20) : Task.CompletedTask;
-
-    /// <summary>LED_BRT_SEQ with 20 pre-encoded bytes (5 slots × 8 nibbles).</summary>
-    public Task SetBrightnessRawAsync(byte[] bytes20) => _ledBrtSeq != null ? WriteAsync(_ledBrtSeq, bytes20) : Task.CompletedTask;
-
-    public Task SetBrightnessSequenceAsync(float[][] perSlot8) =>
-        WriteAsync(_ledBrtSeq!, BoardProtocol.EncodeBrightnessSeq(perSlot8));
-
-    public Task SetLedStepTimeAsync(byte value = 0x14) =>
-        _ledTime != null ? WriteAsync(_ledTime, BoardProtocol.LedTime(value)) : Task.CompletedTask;
-
-    public async Task<int> ReadBatteryPercentAsync()
-    {
-        if (_battery == null) return -1;
-        var rd = await _battery.ReadValueAsync(BluetoothCacheMode.Uncached);
-        if (rd.Status != GattCommunicationStatus.Success || rd.Value.Length == 0) return -1;
-        int pct = ToBytes(rd.Value)[0];
-        BatteryLevelChanged?.Invoke(pct);
-        return pct;
-    }
-
-    // ---- buffer helpers --------------------------------------------------------
-
-    private async Task WriteAsync(GattCharacteristic c, byte[] data)
-    {
+        var c = Char(which) ?? throw new IOException($"write {which}: characteristic not available");
         IBuffer buf = CryptographicBuffer.CreateFromByteArray(data);
         var opt = c.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Write)
             ? GattWriteOption.WriteWithResponse : GattWriteOption.WriteWithoutResponse;
@@ -361,6 +206,14 @@ public sealed class DropMixBoard : IAsyncDisposable
         var r = await c.WriteValueWithResultAsync(buf, opt);
         if (r.Status != GattCommunicationStatus.Success)
             throw new IOException($"write {c.Uuid.ToString()[..8]}: {r.Status}{(r.ProtocolError is byte e ? $" (0x{e:X2})" : "")}");
+    }
+
+    private async Task<byte[]?> ReadAsync(BoardCharacteristic which)
+    {
+        var c = Char(which);
+        if (c == null) return null;
+        var rd = await c.ReadValueAsync(BluetoothCacheMode.Uncached);
+        return rd.Status == GattCommunicationStatus.Success && rd.Value.Length > 0 ? ToBytes(rd.Value) : null;
     }
 
     private static byte[] ToBytes(IBuffer buffer)
@@ -371,12 +224,7 @@ public sealed class DropMixBoard : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        try
-        {
-            if (_dataTx != null) _dataTx.ValueChanged -= OnDataTx;
-            if (_btnSts != null) _btnSts.ValueChanged -= OnButton;
-            _device?.Dispose();
-        }
+        try { _ready = false; _device?.Dispose(); }
         catch { /* ignore */ }
         await Task.CompletedTask;
     }

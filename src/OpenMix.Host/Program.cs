@@ -17,10 +17,18 @@ using OpenMix.Game;
 
 if (args.Length > 0 && args[0] == "--import") { Environment.ExitCode = ImportCli.Run(args[1..]); return; }
 var opt = Options.Parse(args);
+// Setup → game hand-off on macOS: the setup instance passes its pid so the replacement (launched before the old
+// window closes and ends that process) waits for the HTTP port to be free before starting.
+if (opt.WaitPid is int waitPid and > 0)
+{
+    try { using var old = System.Diagnostics.Process.GetProcessById(waitPid); old.WaitForExit(15000); } catch { /* already gone */ }
+}
 string? foundRoot = opt.Root ?? TryFindContentRoot();
 if (foundRoot == null)
-{   // first run: no imported content yet -> the setup screen (import from the user's own APK + OBB), then restart
-    await SetupMode.RunAsync(opt.Port, opt.NoWindow, args, (url, life) => RunTableWindow(url, life));
+{   // first run: no imported content yet -> the setup screen (import from the user's own APK + OBB), then restart.
+    // Blocking (not awaited) keeps this on the process main thread: on macOS the Photino window must run there,
+    // and SetupMode starts its window from the calling thread.
+    SetupMode.RunAsync(opt.Port, opt.NoWindow, args, (url, life) => RunTableWindow(url, life)).GetAwaiter().GetResult();
     return;
 }
 string root = foundRoot;
@@ -816,6 +824,21 @@ app.MapPost("/api/cardcontent/confirm", () => { cardContent.Confirm(); return Re
 app.MapPost("/api/cardcontent/cancel", () => { cardContent.Cancel(); return Results.Ok(); });
 app.MapPost("/api/cardcontent/delete", () => { cardContent.DeleteAll(); return Results.Ok(); });
 app.MapPost("/api/collection/reset", () => { collection.Reset(); claim.Dirty = true; return Results.Ok(); });
+// Cards not yet in the collection, by playlist (Menu → Cards → Collection → Missing cards)
+app.MapGet("/api/collection/missing", () =>
+{
+    var owned = collection.OwnedCids();
+    return decks.Decks.Select(d => new
+    {
+        icon = d.Icon, name = d.Name, kind = d.Kind, season = d.Season,
+        total = table.AllCards.Count(c => c.Icon == d.Icon),
+        missing = table.AllCards.Where(c => c.Icon == d.Icon && !owned.Contains(c.Cid)).Select(c => new
+        {
+            cid = c.Cid, name = c.Name, artist = c.Artist, type = c.Type.ToString(), power = c.Power,
+            image = c.ImageName, art = File.Exists(Path.Combine(pngDir, c.ImageName + ".png")),
+        }).ToArray(),
+    }).ToArray();
+});
 
 // table UI sounds (SFXCard/button_select, slider, card_removed, Actions/SplashAnim): bank clips, random variant
 app.MapPost("/api/uisfx", (MixRequest req) =>
@@ -976,15 +999,16 @@ app.MapGet("/api/watch", async (HttpContext ctx) =>
     catch (OperationCanceledException) { }
 });
 
-// card art
+// card art (Cache-Control only on hits: a 404 fetched before "Download My Collection" must stay uncached so
+// WebKit doesn't keep showing a missing image after the art has been downloaded)
 app.MapGet("/art/{image}", (HttpContext ctx, string image) =>
 {
     var safe = Path.GetFileNameWithoutExtension(image);
-    ctx.Response.Headers.CacheControl = "public, max-age=86400";
     var jpg = Path.Combine(thumbDir, safe + ".jpg");
-    if (File.Exists(jpg)) return Results.File(jpg, "image/jpeg");
+    if (File.Exists(jpg)) { ctx.Response.Headers.CacheControl = "public, max-age=86400"; return Results.File(jpg, "image/jpeg"); }
     var png = Path.Combine(pngDir, safe + ".png");
-    return File.Exists(png) ? Results.File(png, "image/png") : Results.NotFound();
+    if (File.Exists(png)) { ctx.Response.Headers.CacheControl = "public, max-age=86400"; return Results.File(png, "image/png"); }
+    return Results.NotFound();
 });
 // Original game UI art (slot frames, logo, icons, crowd), served from the ripped assets.
 string uiDir = Path.Combine(root, "assets_raw");
@@ -1015,21 +1039,25 @@ Console.WriteLine("Phones on the same Wi-Fi can join at:");
 foreach (var ip in LanAddresses()) Console.WriteLine($"   http://{ip}:{opt.Port}/");
 Console.WriteLine($"   (this PC: http://localhost:{opt.Port}/)");
 if (opt.NoWindow) Console.WriteLine($"Table (host controls): {HostGuard.WindowUrl($"http://localhost:{opt.Port}/table.html")}");
-Console.WriteLine("If phones can't reach it, allow OpenMix through Windows Firewall (Private networks).");
+Console.WriteLine(OperatingSystem.IsMacOS()
+    ? "If phones can't reach it, allow OpenMix to accept incoming connections when macOS asks (System Settings → Network → Firewall)."
+    : "If phones can't reach it, allow OpenMix through Windows Firewall (Private networks).");
 Console.WriteLine();
 
 app.Lifetime.ApplicationStopping.Register(() => { boardCts.Cancel(); player?.Dispose(); });
 if (opt.NoWindow) app.Run();
 else
 {
-    // Standalone app: the table lives in DropMix's own native window (Photino: WebView2 on Windows, WebKitGTK on
-    // Linux). The server for the phones runs inside this process; closing the window stops everything.
-    await app.StartAsync();
+    // Standalone app: the table lives in OpenMix's own native window (Photino: WebView2 on Windows, WKWebView on
+    // macOS, WebKitGTK on Linux). The server for the phones runs inside this process; closing the window stops everything.
+    // Kestrel serves on background threads, so the main thread waits here and hands it straight to RunTableWindow:
+    // Photino's window loop must run on the process main thread on macOS.
+    app.StartAsync().GetAwaiter().GetResult();
     RunTableWindow(HostGuard.WindowUrl($"http://localhost:{opt.Port}/table.html"), app.Lifetime);
     Console.WriteLine("window: closed — shutting down");
     // stop cleanly (board link, audio) but don't wait on open phone/table streams: the window closing means off
     using (var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
-        try { await app.StopAsync(stopCts.Token); } catch { }
+        try { app.StopAsync(stopCts.Token).GetAwaiter().GetResult(); } catch { }
     Console.WriteLine("stopped");
     Environment.Exit(0);
 }
@@ -1067,11 +1095,13 @@ static string? TryFindContentRoot()
 }
 
 // The big-screen game view: Edge in app mode (chromeless window), else the default browser.
-/// <summary>Opens the table in a native window and blocks until the user closes it (Photino needs an STA thread with
-/// its own message loop). If the app is stopped another way, the window is closed too.</summary>
+/// <summary>Opens the table in a native window and blocks until the user closes it. On Windows Photino needs an
+/// STA thread with its own message loop, so the window runs on a dedicated thread; on macOS (WKWebView/AppKit) it
+/// must run on the process's main thread, which is where the host calls this from. If the app is stopped another
+/// way, the window is closed too.</summary>
 static void RunTableWindow(string url, IHostApplicationLifetime life)
 {
-    var t = new Thread(() =>
+    void Body()
     {
         try
         {
@@ -1083,8 +1113,11 @@ static void RunTableWindow(string url, IHostApplicationLifetime life)
                 .SetContextMenuEnabled(false)
                 .SetDevToolsEnabled(false)
                 .SetLogVerbosity(0);
-            var ico = Path.Combine(AppContext.BaseDirectory, "app.ico");   // OpenMix icon
-            if (File.Exists(ico)) w.SetIconFile(ico);
+            if (OperatingSystem.IsWindows())
+            {
+                var ico = Path.Combine(AppContext.BaseDirectory, "app.ico");   // OpenMix icon (Windows reads .ico; macOS uses the bundle's .icns)
+                if (File.Exists(ico)) w.SetIconFile(ico);
+            }
             w.Load(new Uri(url));
             // if the app stops some other way, close the window — but drop the hook once the window is gone: Close()
             // on a finished window waits forever for its (ended) UI thread
@@ -1093,7 +1126,10 @@ static void RunTableWindow(string url, IHostApplicationLifetime life)
             reg.Dispose();
         }
         catch (Exception ex) { Console.WriteLine($"window: couldn't open ({ex.Message}) — browse to {url}"); Thread.Sleep(Timeout.Infinite); }
-    });
+    }
+
+    if (OperatingSystem.IsMacOS()) { Body(); return; }
+    var t = new Thread(Body);
     if (OperatingSystem.IsWindows()) t.SetApartmentState(ApartmentState.STA);
     t.Start(); t.Join();
 }
@@ -1141,6 +1177,7 @@ sealed class BoardStatus
 sealed class Options
 {
     public int Port = 5080; public bool Board; public bool NoBoard; public bool BoardTrace; public bool NoAudio; public bool NoWindow; public bool BoardSim; public bool NoGate; public int Hand = 5;
+    public int WaitPid;   // macOS setup → game hand-off: wait for this process (the setup window) to exit first
     public double GraceSeconds = 15; public string? Root; public string Mode = "freestyle";
     public static Options Parse(string[] a)
     {
@@ -1160,6 +1197,7 @@ sealed class Options
                 case "--no-gate": o.NoGate = true; break;
 #endif
                 case "--hand": o.Hand = int.Parse(a[++i]); break;
+                case "--wait-pid": o.WaitPid = int.Parse(a[++i]); break;
                 case "--grace": o.GraceSeconds = double.Parse(a[++i], System.Globalization.CultureInfo.InvariantCulture); break;
                 case "--root": case "--content": o.Root = a[++i]; break;
                 case "--mode": o.Mode = a[++i]; break;

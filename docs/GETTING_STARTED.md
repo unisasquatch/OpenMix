@@ -1,8 +1,9 @@
 # Getting Started: Add Your Own Song Stems
 
-Out of the box, OpenMix plays each card's MIDI parts through the game's instruments, plus
-voice lines and sound effects. It does **not** play DropMix's recorded song stems: those ship
-encrypted, and OpenMix can't read them and includes no way to decrypt them.
+Out of the box, OpenMix plays voice lines, sound effects, and the board's own transition and
+full-mix sounds. A card's music loops come from sampler stems named by its patches, and those
+ship encrypted (`.mogg`), so a card placed on the board stays silent until plain stems are
+available. OpenMix can't read the encrypted stems and includes no way to decrypt them.
 
 If you have plain `.ogg` or `.wav` stems of your own, OpenMix will play them in place of the
 encrypted ones. This guide shows where to put them so OpenMix picks them up.
@@ -22,16 +23,18 @@ encrypted ones. This guide shows where to put them so OpenMix picks them up.
 The content root is:
 
 ```
-%LOCALAPPDATA%\OpenMix\content
+%LOCALAPPDATA%\OpenMix\content            (Windows)
+~/Library/Application Support/OpenMix/content   (macOS)
 ```
 
-Paste that into the address bar of File Explorer to open it. Each song sits under:
+Paste that into the address bar of File Explorer (or Finder: Go → Go to Folder) to open it.
+Each song sits under:
 
 ```
-content\audio_unpacked\<SongId>\<SongId>\
-    patches\   .fusion text files that name the stems the song wants
-    samples\   where the audio stems go  (you add files here)
-    midi\      the note data             (leave this alone)
+content/audio_unpacked/<SongId>/<SongId>/
+    patches/   .fusion text files that name the stems the song wants
+    samples/   where the audio stems go  (you add files here)
+    midi/      the note data             (leave this alone)
 ```
 
 `<SongId>` is the game's internal name for the song, for example `1977_LOOP`. These are codes,

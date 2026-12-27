@@ -1,12 +1,10 @@
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using OpenMix.Board;
+using SkiaSharp;
 
 namespace OpenMix.Importer;
 
@@ -284,15 +282,18 @@ public sealed class CardAssets
 
     static void Thumb(string png, string jpg)
     {
-        using var src = new Bitmap(png);
-        using var t = new Bitmap(384, 384, PixelFormat.Format24bppRgb);
-        using (var g = Graphics.FromImage(t))
-        {
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.Clear(Color.Black); g.DrawImage(src, 0, 0, 384, 384);
-        }
-        var enc = ImageCodecInfo.GetImageEncoders().First(e => e.FormatID == ImageFormat.Jpeg.Guid);
-        using var p = new EncoderParameters(1); p.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 85L);
-        t.Save(jpg, enc, p);
+        // 384² JPEG thumbnail: scale the art onto a black square (was System.Drawing Bitmap + high-quality bicubic).
+        using var src = SKBitmap.Decode(png);
+        if (src == null) return;
+        using var surface = SKSurface.Create(new SKImageInfo(384, 384, SKColorType.Rgba8888, SKAlphaType.Premul));
+        var canvas = surface.Canvas;
+        canvas.Clear(SKColors.Black);
+        using var paint = new SKPaint { IsAntialias = true };
+        using var art = SKImage.FromBitmap(src);
+        canvas.DrawImage(art, SKRect.Create(384, 384), new SKSamplingOptions(SKCubicResampler.Mitchell), paint);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Jpeg, 85);
+        using var fs = File.Create(jpg);
+        data.SaveTo(fs);
     }
 }

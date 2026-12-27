@@ -1,8 +1,8 @@
 using System.Diagnostics;
-using System.Drawing;
-using System.Drawing.Imaging;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using SkiaSharp;
 
 namespace OpenMix.Importer;
 
@@ -82,35 +82,40 @@ public static class AssetExport
         int n = 0;
         foreach (var f in Directory.EnumerateFiles(dir, "fx_*.png").OrderBy(f => f, StringComparer.Ordinal))
         {
-            using var im = new Bitmap(f);
+            using var im = SKBitmap.Decode(f);
+            if (im == null) continue;
             var box = AlphaBounds(im, 8);
             if (box == null) continue;
             const int pad = 6;
-            var b = Rectangle.FromLTRB(Math.Max(0, box.Value.Left - pad), Math.Max(0, box.Value.Top - pad),
-                                       Math.Min(im.Width, box.Value.Right + pad), Math.Min(im.Height, box.Value.Bottom + pad));
-            using var crop = im.Clone(b, PixelFormat.Format32bppArgb);
-            crop.Save(Path.Combine(dir, "fxp_" + Path.GetFileNameWithoutExtension(f)[3..] + ".png"), ImageFormat.Png);
+            int l = Math.Max(0, box.Value.Left - pad), t = Math.Max(0, box.Value.Top - pad);
+            int r = Math.Min(im.Width, box.Value.Right + pad), btm = Math.Min(im.Height, box.Value.Bottom + pad);
+            using var crop = new SKBitmap();
+            if (!im.ExtractSubset(crop, SKRectI.Create(l, t, r - l, btm - t))) continue;
+            SavePng(crop, Path.Combine(dir, "fxp_" + Path.GetFileNameWithoutExtension(f)[3..] + ".png"));
             n++;
         }
         log($"cropped {n} FX pictograms");
     }
 
-    static Rectangle? AlphaBounds(Bitmap im, int threshold)
+    static SKRectI? AlphaBounds(SKBitmap im, int threshold)
     {
         int l = im.Width, t = im.Height, r = -1, btm = -1;
-        var data = im.LockBits(new Rectangle(0, 0, im.Width, im.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-        try
+        var px = im.Pixels;
+        for (int y = 0; y < im.Height; y++)
         {
-            var row = new byte[data.Stride];
-            for (int y = 0; y < im.Height; y++)
-            {
-                System.Runtime.InteropServices.Marshal.Copy(data.Scan0 + y * data.Stride, row, 0, data.Stride);
-                for (int x = 0; x < im.Width; x++)
-                    if (row[x * 4 + 3] > threshold) { if (x < l) l = x; if (x > r) r = x; if (y < t) t = y; if (y > btm) btm = y; }
-            }
+            int o = y * im.Width;
+            for (int x = 0; x < im.Width; x++)
+                if (px[o + x].Alpha > threshold) { if (x < l) l = x; if (x > r) r = x; if (y < t) t = y; if (y > btm) btm = y; }
         }
-        finally { im.UnlockBits(data); }
-        return r < 0 ? null : Rectangle.FromLTRB(l, t, r + 1, btm + 1);
+        return r < 0 ? null : new SKRectI(l, t, r + 1, btm + 1);
+    }
+
+    static void SavePng(SKBitmap bitmap, string path)
+    {
+        using var image = SKImage.FromBitmap(bitmap);
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        using var fs = File.Create(path);
+        data.SaveTo(fs);
     }
 
     /// <summary>The wheel's pointer is the EQ notch sprite tinted yellow.</summary>
@@ -118,15 +123,16 @@ public static class AssetExport
     {
         var src = Path.Combine(ui, "obb_ui", "wheel_pointer_notch.png");
         if (!File.Exists(src)) return;
-        using var im = new Bitmap(src);
-        using var o = new Bitmap(im.Width, im.Height, PixelFormat.Format32bppArgb);
-        for (int y = 0; y < im.Height; y++)
-            for (int x = 0; x < im.Width; x++)
-            {
-                var c = im.GetPixel(x, y);
-                o.SetPixel(x, y, Color.FromArgb(c.A, c.R * 255 / 255, c.G * 246 / 255, c.B * 30 / 255));
-            }
-        o.Save(Path.Combine(ui, "obb_ui", "wheel_pointer_yellow.png"), ImageFormat.Png);
+        using var im = SKBitmap.Decode(src);
+        if (im == null) return;
+        var px = im.Pixels;
+        for (int i = 0; i < px.Length; i++)
+        {
+            var c = px[i];
+            px[i] = new SKColor((byte)(c.Red * 255 / 255), (byte)(c.Green * 246 / 255), (byte)(c.Blue * 30 / 255), c.Alpha);
+        }
+        im.Pixels = px;
+        SavePng(im, Path.Combine(ui, "obb_ui", "wheel_pointer_yellow.png"));
         log("tinted the wheel pointer");
     }
 
@@ -135,36 +141,55 @@ public static class AssetExport
     {
         var sheet = Path.Combine(ui, "fx_sprite_sheet.png");
         if (!File.Exists(sheet)) return;
-        using var im = new Bitmap(sheet);
-        if (im.Width < 2048 || im.Height < 1280) return;
-        using var cell = im.Clone(new Rectangle(1792, 1024, 256, 256), PixelFormat.Format32bppArgb);
-        cell.Save(Path.Combine(ui, "obb_ui", "wheel_cancel_dm_button.png"), ImageFormat.Png);
+        using var im = SKBitmap.Decode(sheet);
+        if (im == null || im.Width < 2048 || im.Height < 1280) return;
+        using var cell = new SKBitmap();
+        if (!im.ExtractSubset(cell, SKRectI.Create(1792, 1024, 256, 256))) return;
+        SavePng(cell, Path.Combine(ui, "obb_ui", "wheel_cancel_dm_button.png"));
         log("cut the wheel's cancel button");
     }
 
-    /// <summary>The game's fallback UI font is Arial, which ships with Windows.</summary>
+    /// <summary>The game's fallback UI font is Arial, which ships with the OS (Windows: C:\Windows\Fonts, macOS:
+    /// /System/Library/Fonts/Supplemental).</summary>
     static void CopySystemArial(string ui, Action<string> log)
     {
-        var arial = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "arial.ttf");
-        if (File.Exists(arial)) { File.Copy(arial, Path.Combine(ui, "Arial.ttf"), true); log("using Windows' Arial"); }
+        string[] dirs = OperatingSystem.IsMacOS()
+            ? new[] { "/System/Library/Fonts/Supplemental", "/Library/Fonts", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library", "Fonts") }
+            : new[] { Environment.GetFolderPath(Environment.SpecialFolder.Fonts) };
+        var arial = dirs.Where(d => !string.IsNullOrEmpty(d)).Select(d => Path.Combine(d, "arial.ttf")).FirstOrDefault(File.Exists);
+        if (arial != null) { File.Copy(arial, Path.Combine(ui, "Arial.ttf"), true); log("using the system's Arial"); }
     }
 
     static void LinkOrCopy(string from, string to)
     {
         if (File.Exists(to)) return;
-        if (!CreateHardLink(to, from, IntPtr.Zero)) File.Copy(from, to);
+        if (OperatingSystem.IsWindows()) { if (!CreateHardLink(to, from, IntPtr.Zero)) File.Copy(from, to); }
+        else if (link(from, to) != 0) File.Copy(from, to);
     }
 
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool CreateHardLink(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
+
+    [DllImport("libc", SetLastError = true)]
+    static extern int link(string oldpath, string newpath);
 
     internal static void RunTool(string exe, Action<string> log, params string[] args)
     {
-        var psi = new ProcessStartInfo(exe) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        // Framework-dependent .NET tools (.dll: the portable AssetStudioModCLI and Il2CppDumper on macOS) run through
+        // the dotnet muxer, rolled forward onto OpenMix's private runtime when one is bundled.
+        bool isDll = exe.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
+        var muxer = isDll ? DotnetMuxer() : exe;
+        var psi = new ProcessStartInfo(muxer) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        // AssetStudioModCLI creates its cache folder ("temp") in the current directory. A windowed app launched from
+        // Finder/LaunchServices has "/" as its working directory, where that fails (Read-only file system: /temp/),
+        // so tools run from a writable temp folder.
+        psi.WorkingDirectory = Path.Combine(Path.GetTempPath(), "OpenMix-tool-work");
+        Directory.CreateDirectory(psi.WorkingDirectory);
+        if (isDll) psi.ArgumentList.Add(exe);
         foreach (var a in args) psi.ArgumentList.Add(a);
-        // AssetStudioModCLI needs the .NET 9 runtime: use the private copy installed with OpenMix when present
-        var dotnet = Path.Combine(AppContext.BaseDirectory, "tools", "dotnet");
-        if (Directory.Exists(Path.Combine(dotnet, "host", "fxr"))) psi.Environment["DOTNET_ROOT"] = dotnet;
+        var dotnetRoot = isDll ? Path.GetDirectoryName(muxer) : ToolPaths.FindDir("dotnet");
+        if (!string.IsNullOrEmpty(dotnetRoot) && Directory.Exists(Path.Combine(dotnetRoot, "host", "fxr"))) psi.Environment["DOTNET_ROOT"] = dotnetRoot;
+        if (isDll) psi.Environment["DOTNET_ROLL_FORWARD"] = "LatestMajor";   // Il2CppDumper targets net7
         using var p = Process.Start(psi)!;
         var err = p.StandardError.ReadToEndAsync();
         string? line; string last = "";
@@ -172,5 +197,21 @@ public static class AssetExport
         p.WaitForExit();
         if (p.ExitCode != 0) throw new InvalidOperationException($"{Path.GetFileName(exe)} failed ({p.ExitCode}): {err.Result.Trim()} {last}");
         if (last.Length > 0) log(last);
+    }
+
+    /// <summary>The dotnet muxer used for framework-dependent tools: OpenMix's private runtime copy
+    /// (tools/dotnet) when installed, else whichever `dotnet` is on PATH (development).</summary>
+    static string DotnetMuxer()
+    {
+        var name = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+        // "dotnet" = tools/dotnet (Windows installer and the macOS bundle, see installer/mac/build.sh).
+        var privateMuxer = ToolPaths.Find($"dotnet/{name}");
+        if (privateMuxer != null) return privateMuxer;
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var cand = Path.Combine(dir.Trim(), name);
+            if (dir.Trim().Length > 0 && File.Exists(cand)) return cand;
+        }
+        throw new FileNotFoundException($"{name} wasn't found: put a .NET runtime in OpenMix's tools/dotnet folder or install .NET on PATH.");
     }
 }

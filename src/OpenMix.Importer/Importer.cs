@@ -24,12 +24,14 @@ public sealed class Importer
     public string ObbData => Path.Combine(ObbRoot, "assets", "bin", "Data");
     public string DataDir => Path.Combine(_o.ContentRoot, "data");
 
-    /// <summary>AssetStudioModCLI: the given path, else tools\AssetStudioCLI next to OpenMix.</summary>
+    /// <summary>AssetStudioModCLI: the given path, else tools\AssetStudioCLI next to OpenMix. Windows runs the
+    /// .exe build; macOS runs the portable .dll with the bundled dotnet runtime (RunTool handles both).</summary>
     string FindAssetStudio()
     {
-        var c = new[] { _o.AssetStudio, Path.Combine(AppContext.BaseDirectory, "tools", "AssetStudioCLI", "AssetStudioModCLI.exe") }
+        var exe = OperatingSystem.IsWindows() ? "AssetStudioModCLI.exe" : "AssetStudioModCLI.dll";
+        var c = new[] { _o.AssetStudio, ToolPaths.Find($"AssetStudioCLI/{exe}") }
             .FirstOrDefault(p => p != null && File.Exists(p));
-        return c ?? throw new FileNotFoundException("AssetStudioModCLI.exe not found. Download AssetStudioMod (MIT) and pass --assetstudio <path>.");
+        return c ?? throw new FileNotFoundException($"AssetStudioModCLI not found ({exe}). Download AssetStudioMod (MIT) and pass --assetstudio <path>.");
     }
 
     /// <summary>FMOD banks (voice lines, UI sounds) to WAV, and the OBB's sampler instruments (transitions, SFX).
@@ -60,10 +62,11 @@ public sealed class Importer
     /// <summary>Il2CppDumper (MIT): the given path, else tools\Il2CppDumper next to OpenMix.</summary>
     string FindIl2CppDumper()
     {
+        var exe = OperatingSystem.IsWindows() ? "Il2CppDumper.exe" : "Il2CppDumper.dll";
         var c = new[] { _o.Il2CppDumper, Environment.GetEnvironmentVariable("OPENMIX_IL2CPPDUMPER"),
-                        Path.Combine(AppContext.BaseDirectory, "tools", "Il2CppDumper", "Il2CppDumper.exe") }
+                        ToolPaths.Find($"Il2CppDumper/{exe}") }
             .FirstOrDefault(p => !string.IsNullOrEmpty(p) && File.Exists(p));
-        return c ?? throw new FileNotFoundException("Il2CppDumper.exe not found. Download Il2CppDumper (MIT) and pass --il2cppdumper <path>.");
+        return c ?? throw new FileNotFoundException($"Il2CppDumper not found ({exe}). Download Il2CppDumper (MIT) and pass --il2cppdumper <path>.");
     }
 
     /// <summary>The walkthrough, guide, Puzzle and Party settings and the coin-flip curve, read from the game's own scene

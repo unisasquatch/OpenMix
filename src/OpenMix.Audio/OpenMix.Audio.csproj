@@ -1,15 +1,31 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0-windows10.0.26100.0</TargetFramework>
+    <!-- Windows keeps the original WinRT TFM; macOS/Linux build against plain net9.0. -->
+    <TargetFramework Condition="'$(OS)' == 'Windows_NT'">net9.0-windows10.0.26100.0</TargetFramework>
+    <TargetFramework Condition="'$(OS)' != 'Windows_NT'">net9.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
   </PropertyGroup>
 
+  <PropertyGroup>
+    <IsWindowsTarget>$(TargetFramework.Contains('-windows'))</IsWindowsTarget>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(IsWindowsTarget)' == 'true'">
+    <Compile Remove="Playback.Mac.cs" />
+    <Compile Remove="CoreAudioOut.cs" />
+    <PackageReference Include="NAudio" Version="2.2.1" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(IsWindowsTarget)' != 'true'">
+    <!-- NAudio's WaveOutEvent is Windows-only; macOS plays through CoreAudio (Playback.Mac.cs / CoreAudioOut.cs). -->
+    <Compile Remove="Playback.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="NVorbis" Version="0.10.5" />
-    <PackageReference Include="NAudio" Version="2.2.1" />
   </ItemGroup>
 
   <ItemGroup>
